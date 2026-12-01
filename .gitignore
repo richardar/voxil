@@ -1,2 +1,26 @@
-venv
-__pycache__
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Secrets
+.env
+
+# Datasets and model weights: never commit these
+datasets/
+*.nemo
+*.ckpt
+*.onnx
+
+# OS and editors
+.DS_Store
+.vscode/
+.idea/
