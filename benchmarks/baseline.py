@@ -15,18 +15,18 @@ numbers voxil has to beat.
 
 Expected layout (one folder per dataset):
 
-    datasets/
-        voxconverse/
-            audio/abjxc.wav
-            rttm/abjxc.rttm      (optional, same name as the audio file)
+    benchmarks/data/             the committed baseline (see its README.md)
         ami/
-            audio/...
-            rttm/...
+            audio/ES2004a.Mix-Headset.wav
+            rttm/ES2004a.Mix-Headset.rttm   (optional, same name as the audio)
+
+Point --data at another folder with the same layout to run larger datasets.
 
 Usage (uv installs the dependencies listed above on first run):
 
     cp .env.example .env         # then put your Hugging Face token in .env
-    uv run benchmarks/baseline.py --data datasets --systems pyannote,sortformer
+    uv run benchmarks/baseline.py                       # baseline data, both systems
+    uv run benchmarks/baseline.py --data datasets --systems pyannote
 """
 
 import argparse
@@ -118,7 +118,7 @@ def find_files(data_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--data", default="datasets", help="folder with one subfolder per dataset")
+    parser.add_argument("--data", default="benchmarks/data", help="folder with one subfolder per dataset")
     parser.add_argument("--systems", default="pyannote,sortformer", help=f"comma-separated: {', '.join(SYSTEMS)}")
     parser.add_argument("--out", default="benchmarks/results/baseline.csv", help="where to write per-file results")
     args = parser.parse_args()

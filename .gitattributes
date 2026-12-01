@@ -1,0 +1,4 @@
+# Benchmark audio and references are binary-exact baselines: never normalise them
+*.wav binary
+*.flac binary
+*.rttm -text
