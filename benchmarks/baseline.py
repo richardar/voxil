@@ -7,26 +7,23 @@
 #     "python-dotenv",
 # ]
 # ///
-"""Baseline: time stock diarization systems on every dataset.
+#
+# The block above is read by `uv run`: it installs these packages for this
+# script automatically, so there is no separate requirements file to manage.
 
-Runs each system, unmodified, over every audio file and records how long it
-takes from start to end, plus DER when a reference RTTM exists. These are the
-numbers voxil has to beat.
+"""
+Baseline benchmark for voxil.
 
-Expected layout (one folder per dataset):
+Runs two existing diarization models, unmodified, on our test audio and
+records how long each one takes and how accurate it is (DER, lower is
+better). These are the numbers voxil has to beat.
 
-    benchmarks/data/             the committed baseline (see its README.md)
-        ami/
-            audio/ES2004a.Mix-Headset.wav
-            rttm/ES2004a.Mix-Headset.rttm   (optional, same name as the audio)
+    uv run benchmarks/baseline.py                     # both models
+    uv run benchmarks/baseline.py --model pyannote    # just one
 
-Point --data at another folder with the same layout to run larger datasets.
-
-Usage (uv installs the dependencies listed above on first run):
-
-    cp .env.example .env         # then put your Hugging Face token in .env
-    uv run benchmarks/baseline.py                       # baseline data, both systems
-    uv run benchmarks/baseline.py --data datasets --systems pyannote
+Audio lives in benchmarks/data/<dataset>/audio/. If a file has a matching
+reference in benchmarks/data/<dataset>/rttm/ (same name, .rttm), we also
+score its accuracy.
 """
 
 import argparse
@@ -34,154 +31,209 @@ import csv
 import os
 import time
 from pathlib import Path
-
-import soundfile as sf
+import logging
+import soundfile
 import torch
 from dotenv import load_dotenv
 from pyannote.core import Annotation, Segment
 from pyannote.metrics.diarization import DiarizationErrorRate
 
-load_dotenv()  # reads HF_TOKEN from the nearest .env file
+DATA_DIR = Path("benchmarks/data")
+RESULTS_FILE = Path("benchmarks/results/baseline.csv")
 
-AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".ogg"}
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# init logger
+logging.basicConfig(level=logging.INFO)
+
+if torch.cuda.is_available():
+    DEVICE = torch.device("cuda")
+else:
+    DEVICE = torch.device("cpu")
+
+logging.info(f"USING: {DEVICE}")
 
 
-# --- Systems we want to beat ------------------------------------------------
+# init logger
+logging.basicConfig(level=logging.INFO)
 
+
+# ---------------------------------------------------------------------------
+# Model 1: pyannote
+# ---------------------------------------------------------------------------
 
 def load_pyannote():
     from pyannote.audio import Pipeline
 
     pipeline = Pipeline.from_pretrained(
-        "pyannote/speaker-diarization-community-1", token=os.environ.get("HF_TOKEN")
+        "pyannote/speaker-diarization-community-1",
+        token=os.environ["HF_TOKEN"],
     )
     pipeline.to(DEVICE)
-
-    def run(path):
-        return pipeline(str(path)).speaker_diarization
-
-    return run
+    return pipeline
 
 
-def load_sortformer(model_name="nvidia/diar_sortformer_4spk-v1"):
+def diarize_with_pyannote(pipeline, audio_path):
+    output = pipeline(str(audio_path))
+    return output.speaker_diarization
+
+
+# ---------------------------------------------------------------------------
+# Model 2: NVIDIA NeMo Sortformer
+# ---------------------------------------------------------------------------
+
+def load_sortformer():
     from nemo.collections.asr.models import SortformerEncLabelModel
 
-    model = SortformerEncLabelModel.from_pretrained(model_name, map_location=DEVICE)
+    model = SortformerEncLabelModel.from_pretrained(
+        "nvidia/diar_sortformer_4spk-v1",
+        map_location=DEVICE,
+    )
     model.eval()
-
-    def run(path):
-        # NeMo returns lines like "12.340 15.020 speaker_0"
-        lines = model.diarize(audio=[str(path)], batch_size=1, verbose=False)[0]
-        annotation = Annotation()
-        for line in lines:
-            start, end, speaker = line.split()
-            annotation[Segment(float(start), float(end))] = speaker
-        return annotation
-
-    return run
+    return model
 
 
-SYSTEMS = {
-    "pyannote": load_pyannote,
-    "sortformer": load_sortformer,
-}
+def diarize_with_sortformer(model, audio_path):
+    # Sortformer returns plain text lines like "12.340 15.020 speaker_0".
+    # We convert them into the same format pyannote uses (an Annotation),
+    # so both models can be scored the same way.
+    lines = model.diarize(audio=[str(audio_path)], batch_size=1, verbose=False)[0]
+
+    result = Annotation()
+    for line in lines:
+        start, end, speaker = line.split()
+        result[Segment(float(start), float(end))] = speaker
+    return result
 
 
-# --- Helpers ----------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Finding audio and scoring results
+# ---------------------------------------------------------------------------
+
+def find_audio_files():
+    audio_files = []
+    for path in sorted(DATA_DIR.glob("*/audio/*")):
+        if path.suffix.lower() in (".wav", ".flac", ".mp3", ".ogg"):
+            audio_files.append(path)
+    return audio_files
 
 
-def read_rttm(path):
-    """Read a reference RTTM file into a pyannote Annotation."""
-    annotation = Annotation()
-    for line in Path(path).read_text().splitlines():
+def reference_for(audio_path):
+    """The hand-labelled answer for this audio file, or None if we don't have one.
+
+    benchmarks/data/ami/audio/X.wav  ->  benchmarks/data/ami/rttm/X.rttm
+    """
+    dataset_dir = audio_path.parent.parent
+    rttm_path = dataset_dir / "rttm" / (audio_path.stem + ".rttm")
+    if not rttm_path.exists():
+        return None
+
+    # Each RTTM line looks like:
+    # SPEAKER <file> 1 <start> <duration> <NA> <NA> <speaker> <NA> <NA>
+    reference = Annotation()
+    for line in rttm_path.read_text().splitlines():
         fields = line.split()
         if not fields or fields[0] != "SPEAKER":
             continue
-        start, duration, speaker = float(fields[3]), float(fields[4]), fields[7]
-        annotation[Segment(start, start + duration)] = speaker
-    return annotation
+        start = float(fields[3])
+        duration = float(fields[4])
+        speaker = fields[7]
+        reference[Segment(start, start + duration)] = speaker
+    return reference
 
 
-def find_files(data_dir):
-    """Yield (dataset name, audio path, rttm path or None) for every audio file."""
-    for dataset in sorted(p for p in Path(data_dir).iterdir() if p.is_dir()):
-        for audio in sorted((dataset / "audio").rglob("*")):
-            if audio.suffix.lower() not in AUDIO_EXTENSIONS:
-                continue
-            rttm = dataset / "rttm" / (audio.stem + ".rttm")
-            yield dataset.name, audio, rttm if rttm.exists() else None
+def diarization_error_rate(reference, prediction):
+    # collar=0 and skip_overlap=False is the strictest setting:
+    # every second of every speaker counts, including overlapping speech.
+    metric = DiarizationErrorRate(collar=0.0, skip_overlap=False)
+    return metric(reference, prediction)
 
 
-# --- Main -------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Running the benchmark
+# ---------------------------------------------------------------------------
+
+def benchmark(model_name, load_model, diarize, audio_files):
+    print(f"\n=== {model_name} ===")
+
+    start = time.perf_counter()
+    model = load_model()
+    print(f"Model loaded in {time.perf_counter() - start:.1f}s")
+
+    # The first run on a GPU is slower (CUDA start-up, kernel compilation),
+    # so do one run we don't time.
+    diarize(model, audio_files[0])
+
+    results = []
+    for audio_path in audio_files:
+        audio_seconds = soundfile.info(str(audio_path)).duration
+
+        start = time.perf_counter()
+        prediction = diarize(model, audio_path)
+        run_seconds = time.perf_counter() - start
+
+        speed = audio_seconds / run_seconds  # 60 means one hour of audio per minute
+
+        reference = reference_for(audio_path)
+        if reference is None:
+            der = None
+            der_text = "no reference"
+        else:
+            der = diarization_error_rate(reference, prediction)
+            der_text = f"DER {der:.1%}"
+
+        print(f"{audio_path.name}: {audio_seconds:.0f}s of audio in "
+              f"{run_seconds:.1f}s ({speed:.0f}x real time), {der_text}")
+
+        results.append({
+            "model": model_name,
+            "dataset": audio_path.parent.parent.name,
+            "file": audio_path.name,
+            "audio_seconds": round(audio_seconds, 2),
+            "run_seconds": round(run_seconds, 2),
+            "speed": round(speed, 1),
+            "der": None if der is None else round(der, 4),
+        })
+
+    total_audio = sum(r["audio_seconds"] for r in results)
+    total_time = sum(r["run_seconds"] for r in results)
+    print(f"Total: {total_audio / 60:.1f} min of audio in {total_time:.1f}s "
+          f"({total_audio / total_time:.0f}x real time)")
+
+    return results
+
+
+def save_results(results):
+    RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(RESULTS_FILE, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(results[0].keys()))
+        writer.writeheader()
+        writer.writerows(results)
+    print(f"\nResults saved to {RESULTS_FILE}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--data", default="benchmarks/data", help="folder with one subfolder per dataset")
-    parser.add_argument("--systems", default="pyannote,sortformer", help=f"comma-separated: {', '.join(SYSTEMS)}")
-    parser.add_argument("--out", default="benchmarks/results/baseline.csv", help="where to write per-file results")
+    parser = argparse.ArgumentParser(description="Time and score existing diarization models.")
+    parser.add_argument("--model", choices=["pyannote", "sortformer", "both"], default="both")
     args = parser.parse_args()
 
-    files = list(find_files(args.data))
-    if not files:
-        raise SystemExit(f"No audio found under {args.data}/<dataset>/audio/")
-    print(f"{len(files)} files, device: {DEVICE}"
-          + (f" ({torch.cuda.get_device_name()})" if DEVICE.type == "cuda" else ""))
+    load_dotenv()  # puts HF_TOKEN from the .env file into os.environ
+    if not os.environ.get("HF_TOKEN"):
+        raise SystemExit("HF_TOKEN is missing: copy .env.example to .env and add your Hugging Face token.")
 
-    rows = []
-    for system in args.systems.split(","):
-        print(f"\n=== {system} ===")
-        start = time.perf_counter()
-        run = SYSTEMS[system]()
-        load_seconds = time.perf_counter() - start
-        print(f"model load: {load_seconds:.1f}s")
+    audio_files = find_audio_files()
+    if not audio_files:
+        raise SystemExit(f"No audio found in {DATA_DIR}/<dataset>/audio/")
 
-        run(files[0][1])  # warm-up, not timed (CUDA setup, kernel compilation)
+    print(f"Found {len(audio_files)} audio file(s). Running on: {DEVICE}")
+    if DEVICE.type == "cuda":
+        print(f"GPU: {torch.cuda.get_device_name()}")
 
-        for dataset, audio, rttm in files:
-            duration = sf.info(str(audio)).duration
+    results = []
+    if args.model in ("pyannote", "both"):
+        results += benchmark("pyannote", load_pyannote, diarize_with_pyannote, audio_files)
+    if args.model in ("sortformer", "both"):
+        results += benchmark("sortformer", load_sortformer, diarize_with_sortformer, audio_files)
 
-            start = time.perf_counter()
-            hypothesis = run(audio)
-            seconds = time.perf_counter() - start
-
-            der = None
-            if rttm is not None:
-                metric = DiarizationErrorRate(collar=0.0, skip_overlap=False)
-                der = metric(read_rttm(rttm), hypothesis)
-
-            rows.append({
-                "system": system, "dataset": dataset, "file": audio.name,
-                "audio_s": round(duration, 2), "time_s": round(seconds, 2),
-                "speed_x": round(duration / seconds, 1),
-                "der": None if der is None else round(der, 4),
-            })
-            print(f"{dataset:>14} {audio.name:<30} {duration:8.1f}s audio "
-                  f"{seconds:7.1f}s  {duration / seconds:6.1f}x"
-                  + ("" if der is None else f"  DER {der:.1%}"))
-
-    # Per-file results
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    with open(args.out, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
-        writer.writeheader()
-        writer.writerows(rows)
-
-    # Summary per system and dataset
-    print("\n=== Summary ===")
-    print(f"{'system':<12} {'dataset':<14} {'files':>5} {'audio h':>8} {'time h':>7} {'speed':>7} {'mean DER':>9}")
-    groups = {}
-    for row in rows:
-        groups.setdefault((row["system"], row["dataset"]), []).append(row)
-    for (system, dataset), group in groups.items():
-        audio = sum(r["audio_s"] for r in group)
-        taken = sum(r["time_s"] for r in group)
-        ders = [r["der"] for r in group if r["der"] is not None]
-        mean_der = f"{sum(ders) / len(ders):.1%}" if ders else "-"
-        print(f"{system:<12} {dataset:<14} {len(group):>5} {audio / 3600:>8.2f} "
-              f"{taken / 3600:>7.2f} {audio / taken:>6.1f}x {mean_der:>9}")
-    print(f"\nPer-file results written to {args.out}")
+    save_results(results)
 
 
 if __name__ == "__main__":
