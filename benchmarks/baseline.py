@@ -14,12 +14,16 @@
 """
 Baseline benchmark for voxil.
 
-Runs two existing diarization models, unmodified, on our test audio and
+Runs existing diarization models, unmodified, on our test audio and
 records how long each one takes and how accurate it is (DER, lower is
 better). These are the numbers voxil has to beat.
 
-    uv run benchmarks/baseline.py                     # both models
-    uv run benchmarks/baseline.py --model pyannote    # just one
+    uv run benchmarks/baseline.py                          # all models
+    uv run benchmarks/baseline.py --model pyannote         # just one
+    uv run benchmarks/baseline.py --model sortformer-v2.1
+
+If a model runs out of GPU memory on a file, that file is recorded as
+"OOM" in the results instead of stopping the whole benchmark.
 
 Audio lives in benchmarks/data/<dataset>/audio/. If a file has a matching
 reference in benchmarks/data/<dataset>/rttm/ (same name, .rttm), we also
@@ -77,10 +81,12 @@ def diarize_with_pyannote(pipeline, audio_path):
 
 
 # ---------------------------------------------------------------------------
-# Model 2: NVIDIA NeMo Sortformer
+# Model 2: NVIDIA Sortformer v1 (offline)
 # ---------------------------------------------------------------------------
+# Looks at the whole recording at once. Its attention memory grows with the
+# square of the audio length, so long files can run out of GPU memory.
 
-def load_sortformer():
+def load_sortformer_v1():
     from nemo.collections.asr.models import SortformerEncLabelModel
 
     model = SortformerEncLabelModel.from_pretrained(
@@ -88,6 +94,33 @@ def load_sortformer():
         map_location=DEVICE,
     )
     model.eval()
+    return model
+
+
+# ---------------------------------------------------------------------------
+# Model 3: NVIDIA Sortformer v2.1 (streaming)
+# ---------------------------------------------------------------------------
+# Reads the audio in chunks and keeps a small cache of the speakers it has
+# heard so far, so memory stays flat however long the file is. This is
+# NVIDIA's recommended way to run Sortformer on long recordings.
+
+def load_sortformer_v2_1():
+    from nemo.collections.asr.models import SortformerEncLabelModel
+
+    model = SortformerEncLabelModel.from_pretrained(
+        "nvidia/diar_streaming_sortformer_4spk-v2.1",
+        map_location=DEVICE,
+    )
+    model.eval()
+
+    # NVIDIA's "very high latency" settings from the model card: the largest
+    # chunks, which give the best throughput for offline batch work.
+    # Units are encoder frames (1 frame = 80 ms of audio).
+    model.sortformer_modules.chunk_len = 340
+    model.sortformer_modules.chunk_right_context = 40
+    model.sortformer_modules.fifo_len = 40
+    model.sortformer_modules.spkcache_update_period = 300
+    model.sortformer_modules.spkcache_len = 188
     return model
 
 
@@ -160,14 +193,33 @@ def benchmark(model_name, load_model, diarize, audio_files):
 
     # The first run on a GPU is slower (CUDA start-up, kernel compilation),
     # so do one run we don't time.
-    diarize(model, audio_files[0])
+    try:
+        diarize(model, audio_files[0])
+    except torch.OutOfMemoryError:
+        print("Warm-up ran out of GPU memory; still trying each file below.")
+        torch.cuda.empty_cache()
 
     results = []
     for audio_path in audio_files:
         audio_seconds = soundfile.info(str(audio_path)).duration
 
         start = time.perf_counter()
-        prediction = diarize(model, audio_path)
+        try:
+            prediction = diarize(model, audio_path)
+        except torch.OutOfMemoryError:
+            torch.cuda.empty_cache()  # give the memory back before the next file
+            print(f"{audio_path.name}: {audio_seconds:.0f}s of audio, OUT OF GPU MEMORY")
+            results.append({
+                "model": model_name,
+                "dataset": audio_path.parent.parent.name,
+                "file": audio_path.name,
+                "audio_seconds": round(audio_seconds, 2),
+                "status": "OOM",
+                "run_seconds": None,
+                "speed": None,
+                "der": None,
+            })
+            continue
         run_seconds = time.perf_counter() - start
 
         speed = audio_seconds / run_seconds  # 60 means one hour of audio per minute
@@ -188,15 +240,25 @@ def benchmark(model_name, load_model, diarize, audio_files):
             "dataset": audio_path.parent.parent.name,
             "file": audio_path.name,
             "audio_seconds": round(audio_seconds, 2),
+            "status": "ok",
             "run_seconds": round(run_seconds, 2),
             "speed": round(speed, 1),
             "der": None if der is None else round(der, 4),
         })
 
-    total_audio = sum(r["audio_seconds"] for r in results)
-    total_time = sum(r["run_seconds"] for r in results)
-    print(f"Total: {total_audio / 60:.1f} min of audio in {total_time:.1f}s "
-          f"({total_audio / total_time:.0f}x real time)")
+    finished = [r for r in results if r["status"] == "ok"]
+    failed = len(results) - len(finished)
+    if finished:
+        total_audio = sum(r["audio_seconds"] for r in finished)
+        total_time = sum(r["run_seconds"] for r in finished)
+        print(f"Total: {total_audio / 60:.1f} min of audio in {total_time:.1f}s "
+              f"({total_audio / total_time:.0f}x real time)")
+    if failed:
+        print(f"{failed} file(s) ran out of GPU memory")
+
+    # Free this model's GPU memory so the next model starts with a clean card.
+    del model
+    torch.cuda.empty_cache()
 
     return results
 
@@ -212,7 +274,11 @@ def save_results(results):
 
 def main():
     parser = argparse.ArgumentParser(description="Time and score existing diarization models.")
-    parser.add_argument("--model", choices=["pyannote", "sortformer", "both"], default="both")
+    parser.add_argument(
+        "--model",
+        choices=["pyannote", "sortformer-v1", "sortformer-v2.1", "all"],
+        default="all",
+    )
     args = parser.parse_args()
 
     load_dotenv()  # puts HF_TOKEN from the .env file into os.environ
@@ -222,16 +288,18 @@ def main():
     audio_files = find_audio_files()
     if not audio_files:
         raise SystemExit(f"No audio found in {DATA_DIR}/<dataset>/audio/")
-
+    print("Loaded Audio files")
     print(f"Found {len(audio_files)} audio file(s). Running on: {DEVICE}")
     if DEVICE.type == "cuda":
         print(f"GPU: {torch.cuda.get_device_name()}")
 
     results = []
-    if args.model in ("pyannote", "both"):
+    if args.model in ("pyannote", "all"):
         results += benchmark("pyannote", load_pyannote, diarize_with_pyannote, audio_files)
-    if args.model in ("sortformer", "both"):
-        results += benchmark("sortformer", load_sortformer, diarize_with_sortformer, audio_files)
+    if args.model in ("sortformer-v1", "all"):
+        results += benchmark("sortformer-v1", load_sortformer_v1, diarize_with_sortformer, audio_files)
+    if args.model in ("sortformer-v2.1", "all"):
+        results += benchmark("sortformer-v2.1", load_sortformer_v2_1, diarize_with_sortformer, audio_files)
 
     save_results(results)
 
